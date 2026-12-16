@@ -41,6 +41,8 @@ stop() {
 }
 
 url() { grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' tunnel.log 2>/dev/null | tail -1; }
+# Does the public URL reach this machine's server? (Health needs no token.)
+reachable() { [[ -n $(url) ]] && curl -fsS -m 10 -o /dev/null "$(url)/health" 2>/dev/null; }
 
 case "${1:-start}" in
   stop)
@@ -51,7 +53,10 @@ case "${1:-start}" in
     for p in server tunnel; do
       if [[ -f $p.pid ]] && kill -0 "$(cat $p.pid)" 2>/dev/null; then echo "$p: running"; else echo "$p: stopped"; fi
     done
-    if [[ -f tunnel.pid ]] && kill -0 "$(cat tunnel.pid)" 2>/dev/null; then echo "url: $(url)/mcp"; fi
+    if [[ -f tunnel.pid ]] && kill -0 "$(cat tunnel.pid)" 2>/dev/null; then
+      echo "url: $(url)/mcp"
+      if reachable; then echo "reachable: yes"; else echo "reachable: not yet (a new tunnel can take a minute or two)"; fi
+    fi
     exit 0
     ;;
   start) ;;
@@ -180,6 +185,26 @@ if ! connected; then
   tail -20 tunnel.log >&2
   stop >/dev/null
   exit 1
+fi
+
+# Registered is not reachable yet: the new hostname can take a minute or two to show up in DNS, and until it does
+# the URL fails everywhere. Wait for it, so the URL handed out works the first time. A lookup made too early is
+# cached for only 60 s (the zone's negative TTL), so polling does no harm.
+echo "tunnel registered; waiting for $(url) to answer…"
+for _ in $(seq 36); do
+  reachable && break
+  kill -0 "$(cat tunnel.pid)" 2>/dev/null || break
+  sleep 5
+done
+if ! kill -0 "$(cat tunnel.pid)" 2>/dev/null; then
+  echo "the tunnel exited; see $HOME_DIR/tunnel.log" >&2
+  tail -20 tunnel.log >&2
+  stop >/dev/null
+  exit 1
+fi
+if ! reachable; then
+  # Not fatal: this machine may be unable to reach its own public URL even when others can.
+  echo "warning: $(url) does not answer from here yet. Check with: bash $SELF status" >&2
 fi
 
 cat <<EOF
