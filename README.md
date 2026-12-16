@@ -18,8 +18,12 @@ REMOTE_COMPUTE_URL=https://<random>.trycloudflare.com/mcp
 REMOTE_COMPUTE_TOKEN=<token>
 ```
 
-`bash ~/.remote-compute/start.sh status` shows whether it's running; `… stop` stops it. If you ran it from a
-checkout, use that checkout's `start.sh` instead.
+`bash ~/.remote-compute/start.sh status` shows whether it's running and whether the URL answers; `… stop` stops
+it. If you ran it from a checkout, use that checkout's `start.sh` instead.
+
+A new quick tunnel registers with Cloudflare in seconds, but its hostname can take a minute or two to resolve. Until
+then the URL fails everywhere, so `start.sh` waits for the URL to answer before it prints the two lines. Running
+`start.sh` again doesn't help a slow tunnel: it stops the current one and starts a new URL with the same wait.
 
 ## Safety
 
