@@ -16,6 +16,7 @@ import base64
 import hmac
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -33,6 +34,11 @@ JOBS = HOME / "jobs"
 RUN_MAX_S = 90
 OUT_MAX = 64 * 1024
 READ_MAX = 8 * 1024 * 1024
+# The largest request body: a 4 MB chunk from client.py is about 5.6 MB once in base64 and JSON.
+BODY_MAX = 32 * 1024 * 1024
+JOB_ID = re.compile(r"^[0-9]{4}-[0-9]{6}-[A-Za-z0-9_-]{1,32}$")
+# Control characters in a request line would reach server.log, and a terminal, as they are.
+_CTRL = {c: "\\x%02x" % c for c in list(range(0x20)) + list(range(0x7F, 0xA0))}
 
 TOKEN = ""
 DEFAULT_CWD = str(Path.home())
@@ -87,6 +93,8 @@ def t_run(a):
 
 
 def job_meta(jid):
+    if not isinstance(jid, str) or not JOB_ID.match(jid):
+        raise ValueError("no job %r" % (jid,))
     f = JOBS / jid / "meta.json"
     if not f.exists():
         raise ValueError("no job %s" % jid)
@@ -146,7 +154,7 @@ def t_job(a):
     jid = a["id"]
     m = job_state(jid)
     n = int(a.get("tail", 8000))
-    log = JOBS / jid / "log"
+    log = JOBS / m["id"] / "log"
     size = log.stat().st_size if log.exists() else 0
     with open(log, "rb") as f:
         f.seek(max(0, size - n))
@@ -343,18 +351,29 @@ def handle(msg):
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "remote-compute-mcp"
+    sys_version = ""
+    # Drop a connection that sends nothing for this long, so a slow or idle client can't hold a thread. Longer than
+    # cloudflared's 90 s keep-alive, so cloudflared is the one that closes idle connections it pools.
+    timeout = 120
 
     def log_message(self, fmt, *args):
-        sys.stderr.write("%s %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
+        sys.stderr.write("%s %s\n" % (time.strftime("%H:%M:%S"), (fmt % args).translate(_CTRL)))
 
-    def reply(self, code, body=None):
+    def reply(self, code, body=None, close=False):
         data = json.dumps(body).encode() if body is not None else b""
         self.send_response(code)
         if body is not None:
             self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
+        if close:
+            # A body this server did not read would be taken for the next request on the connection.
+            self.send_header("Connection", "close")
+            self.close_connection = True
         self.end_headers()
         self.wfile.write(data)
+
+    def has_body(self):
+        return bool(self.headers.get("Transfer-Encoding")) or self.headers.get("Content-Length", "0").strip() not in ("", "0")
 
     def authorized(self):
         got = self.headers.get("Authorization", "")
@@ -362,22 +381,37 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.rstrip("/") == "/health":
-            return self.reply(200, {"ok": True})
+            return self.reply(200, {"ok": True}, close=self.has_body())
         # No server-initiated stream: every reply comes back on its POST.
-        self.reply(405, {"error": "POST JSON-RPC to /mcp"})
+        self.reply(405, {"error": "POST JSON-RPC to /mcp"}, close=self.has_body())
 
     def do_DELETE(self):
-        self.reply(200 if self.authorized() else 401, {})
+        ok = self.authorized()
+        if not ok:
+            time.sleep(1)
+        self.reply(200 if ok else 401, {}, close=self.has_body())
 
     def do_POST(self):
         if self.path.split("?")[0].rstrip("/") != "/mcp":
-            return self.reply(404, {"error": "not found"})
+            return self.reply(404, {"error": "not found"}, close=True)
         if not self.authorized():
             time.sleep(1)
-            return self.reply(401, {"error": "bad or missing bearer token"})
+            return self.reply(401, {"error": "bad or missing bearer token"}, close=True)
+        if self.headers.get("Transfer-Encoding"):
+            return self.reply(411, {"error": "send a Content-Length, not Transfer-Encoding"}, close=True)
         try:
-            n = int(self.headers.get("Content-Length", 0))
-            msg = json.loads(self.rfile.read(n) or b"null")
+            n = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            n = -1
+        if not 0 <= n <= BODY_MAX:
+            return self.reply(413 if n > BODY_MAX else 400, {"error": "Content-Length must be 0 to %d" % BODY_MAX}, close=True)
+        try:
+            raw = self.rfile.read(n)
+        except OSError:  # timed out partway: the rest of the body is still on the connection
+            self.close_connection = True
+            return
+        try:
+            msg = json.loads(raw or b"null")
         except Exception as e:
             return self.reply(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(e)}})
         if isinstance(msg, list):

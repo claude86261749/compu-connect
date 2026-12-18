@@ -19,9 +19,11 @@ import base64
 import io
 import json
 import os
+import stat
 import sys
 import tarfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -32,6 +34,8 @@ def config():
     env = {}
     f = Path.home() / ".remote-compute.env"
     if f.exists():
+        if f.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+            print("warning: %s holds the token and others can read it; chmod 600 it" % f, file=sys.stderr)
         for line in f.read_text().splitlines():
             if "=" in line:
                 k, v = line.split("=", 1)
@@ -40,6 +44,9 @@ def config():
     token = os.environ.get("REMOTE_COMPUTE_TOKEN") or env.get("REMOTE_COMPUTE_TOKEN")
     if not url or not token:
         sys.exit("set REMOTE_COMPUTE_URL and REMOTE_COMPUTE_TOKEN, or write them to ~/.remote-compute.env")
+    u = urllib.parse.urlsplit(url)
+    if u.scheme != "https" and not (u.scheme == "http" and u.hostname in ("127.0.0.1", "localhost", "::1")):
+        sys.exit("REMOTE_COMPUTE_URL must be https:// (plain http only to this machine): the token would go in the clear")
     return url, token
 
 

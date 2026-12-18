@@ -31,6 +31,22 @@ checkout, use that checkout's `start.sh` instead.
   Keep the token private and stop the server when you're done. To rotate it, delete `~/.remote-compute/token`
   and start again.
 - The tunnel URL changes every time it starts. The token stays until you delete it.
+- Requests the server turns away (wrong token, wrong path, a body it won't read) close the connection, so an
+  unread body can't be taken for a second request on a connection cloudflared reuses. Bodies must have a
+  `Content-Length` of at most 32 MB, idle connections drop after 120 s, and control characters in request lines
+  are escaped in `server.log`.
+
+What you still trust:
+
+- **Cloudflare.** It ends TLS at its edge, so it sees the token and every command and file in plain text. For
+  traffic it mustn't see, use your own tunnel (SSH, WireGuard) in place of a quick tunnel.
+- **This repo and GitHub.** `curl … | bash` runs whatever `start.sh` is on the default branch, and a start
+  without a checkout fetches `server.py` from there again. To pin a version, set
+  `COMPU_CONNECT_RAW=https://raw.githubusercontent.com/claude86261749/compu-connect/<commit>`, or run from a
+  checkout you've read. cloudflared comes from Cloudflare's latest GitHub release, over HTTPS, without a pinned
+  checksum; install it from your package manager first if you'd rather.
+- **Wherever the token goes.** Handing it to Claude puts it in that conversation. Rotate it (delete
+  `~/.remote-compute/token`, start again) once you're done.
 
 ## Files
 

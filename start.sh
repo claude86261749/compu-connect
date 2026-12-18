@@ -18,6 +18,10 @@
 # tunnel is the one way in, and every request through it must carry the token.
 set -euo pipefail
 
+# The whole script is one block, so bash reads all of it before running any: a download cut short (curl | bash)
+# is a syntax error that runs nothing, not a half script that runs.
+{
+
 RAW="${COMPU_CONNECT_RAW:-https://raw.githubusercontent.com/claude86261749/compu-connect/HEAD}"
 HOME_DIR="${REMOTE_COMPUTE_HOME:-$HOME/.remote-compute}"
 PORT="${PORT:-8765}"
@@ -31,9 +35,19 @@ HERE=""
 chmod 700 "$HOME_DIR"
 cd "$HOME_DIR"
 
+# Is the process in NAME.pid still ours? A pid left from before a reboot may since belong to something else.
+alive() {
+  local pid want
+  [[ -f $1.pid ]] || return 1
+  pid="$(cat "$1.pid")"
+  [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null || return 1
+  case $1 in server) want=server.py ;; tunnel) want=cloudflared ;; esac
+  [[ ! -r /proc/$pid/cmdline ]] || tr '\0' ' ' < "/proc/$pid/cmdline" | grep -q "$want"
+}
+
 stop() {
   for p in server tunnel; do
-    if [[ -f $p.pid ]] && kill -0 "$(cat $p.pid)" 2>/dev/null; then
+    if alive $p; then
       kill "$(cat $p.pid)" && echo "stopped $p"
     fi
     rm -f $p.pid
@@ -49,9 +63,9 @@ case "${1:-start}" in
     ;;
   status)
     for p in server tunnel; do
-      if [[ -f $p.pid ]] && kill -0 "$(cat $p.pid)" 2>/dev/null; then echo "$p: running"; else echo "$p: stopped"; fi
+      if alive $p; then echo "$p: running"; else echo "$p: stopped"; fi
     done
-    if [[ -f tunnel.pid ]] && kill -0 "$(cat tunnel.pid)" 2>/dev/null; then echo "url: $(url)/mcp"; fi
+    if alive tunnel; then echo "url: $(url)/mcp"; fi
     exit 0
     ;;
   start) ;;
@@ -192,3 +206,5 @@ MCP server is up. Give Claude these two lines:
 Anyone with the token has a shell here as $(id -un). Stop with: bash $SELF stop
 Logs: $HOME_DIR/server.log, $HOME_DIR/tunnel.log, jobs in $HOME_DIR/jobs/
 EOF
+exit 0
+}
