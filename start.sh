@@ -9,13 +9,14 @@
 #
 #     curl -fsSL https://raw.githubusercontent.com/claude86261749/compu-connect/HEAD/start.sh | bash
 #
-# Runs on a bare Ubuntu/Debian or Amazon Linux 2/2023: python3, curl, tar and CA certificates are installed with
-# apt-get, dnf or yum if they are missing (as root, or through sudo). cloudflared is downloaded into
+# Runs on a bare Ubuntu/Debian or Amazon Linux 2/2023: python3, curl, tar, CA certificates and python3's
+# cryptography package are installed with apt-get, dnf or yum (or pip, for cryptography) if they are missing. cloudflared is downloaded into
 # ~/.remote-compute if it isn't installed. The quick tunnel's URL changes every time it starts.
 #
 # Nothing secret is in this repo. The token is made here, on first start, and kept in ~/.remote-compute/token
 # (readable only by you); it stays until you delete that file. The server listens on 127.0.0.1 only, so the
-# tunnel is the one way in, and every request through it must carry the token.
+# tunnel is the one way in. Every request and reply is sealed end to end with keys made from the token, which
+# itself is never sent, so neither Cloudflare nor a proxy on the way can read them.
 set -euo pipefail
 
 # The whole script is one block, so bash reads all of it before running any: a download cut short (curl | bash)
@@ -81,42 +82,51 @@ have_certs() {
   [[ -s /etc/ssl/certs/ca-certificates.crt || -s /etc/pki/tls/certs/ca-bundle.crt || -s /etc/ssl/cert.pem ]]
 }
 
-need=""
-command -v python3 >/dev/null || need="$need python3"
-command -v curl >/dev/null || need="$need curl"
-command -v tar >/dev/null || need="$need tar"
-have_certs || need="$need ca-certificates"
-
-if [[ -n $need ]]; then
-  if [[ $(id -u) -eq 0 ]]; then
-    SUDO=""
-  elif command -v sudo >/dev/null; then
-    SUDO="sudo"
-  else
-    echo "missing:$need, and this isn't root and there is no sudo to install them" >&2
-    exit 1
+# install PACKAGE... with apt-get, dnf or yum, as root or through sudo; false if it can't.
+install() {
+  local sudo=""
+  if [[ $(id -u) -ne 0 ]]; then
+    command -v sudo >/dev/null || { echo "missing: $*, and this isn't root and there is no sudo to install them" >&2; return 1; }
+    sudo="sudo"
   fi
-  echo "installing:$need"
+  echo "installing: $*"
   if command -v apt-get >/dev/null; then
-    $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -qq < /dev/null
-    # shellcheck disable=SC2086
-    $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $need < /dev/null >/dev/null
+    $sudo env DEBIAN_FRONTEND=noninteractive apt-get update -qq < /dev/null &&
+      $sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@" < /dev/null >/dev/null
   elif command -v dnf >/dev/null; then
     # Amazon Linux 2023 ships curl-minimal, which conflicts with the curl package; either one does here.
-    # shellcheck disable=SC2086
-    $SUDO dnf install -y -q --allowerasing $need < /dev/null >/dev/null
+    $sudo dnf install -y -q --allowerasing "$@" < /dev/null >/dev/null
   elif command -v yum >/dev/null; then
-    # shellcheck disable=SC2086
-    $SUDO yum install -y -q $need < /dev/null >/dev/null
+    $sudo yum install -y -q "$@" < /dev/null >/dev/null
   else
-    echo "missing:$need, and there is no apt-get, dnf or yum here to install them" >&2
-    exit 1
+    echo "missing: $*, and there is no apt-get, dnf or yum here to install them" >&2
+    return 1
   fi
-fi
+}
+
+need=()
+command -v python3 >/dev/null || need+=(python3)
+command -v curl >/dev/null || need+=(curl)
+command -v tar >/dev/null || need+=(tar)
+have_certs || need+=(ca-certificates)
+if [[ ${#need[@]} -gt 0 ]]; then install "${need[@]}" || exit 1; fi
 
 if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 7))'; then
   echo "server.py needs Python 3.7 or later; this is $(python3 --version 2>&1)" >&2
   exit 1
+fi
+
+# The server seals everything end to end with AES-GCM, from the cryptography package: the system's, or pip's.
+have_crypto() { python3 -c 'from cryptography.hazmat.primitives.ciphers.aead import AESGCM' 2>/dev/null; }
+if ! have_crypto; then
+  install python3-cryptography || true
+  if ! have_crypto; then
+    echo "installing cryptography with pip, for this user"
+    python3 -m pip --version >/dev/null 2>&1 || install python3-pip || true
+    python3 -m pip install -q --user cryptography 2>/dev/null ||
+      python3 -m pip install -q --user --break-system-packages cryptography || true
+  fi
+  have_crypto || { echo "could not install the cryptography package for python3; install it and start again" >&2; exit 1; }
 fi
 
 # ---------- the server, from this checkout or from the repo ----------
@@ -202,6 +212,9 @@ MCP server is up. Give Claude these two lines:
 
   REMOTE_COMPUTE_URL=$(url)/mcp
   REMOTE_COMPUTE_TOKEN=$(cat token)
+
+Everything is sealed end to end with keys made from the token, which itself is never sent: use client.py, or
+"client.py mcp" as a local MCP server. Neither Cloudflare nor a proxy on the way can read the traffic.
 
 Anyone with the token has a shell here as $(id -un). Stop with: bash $SELF stop
 Logs: $HOME_DIR/server.log, $HOME_DIR/tunnel.log, jobs in $HOME_DIR/jobs/

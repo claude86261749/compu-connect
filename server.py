@@ -2,9 +2,13 @@
 """Remote Compute: a small MCP server for this machine, so a Claude Code session that can only reach the web over
 HTTPS can work on it: run commands, start long jobs and read their logs, and move files both ways.
 
-Python 3.7+, standard library only. It speaks MCP's streamable HTTP transport (JSON-RPC over POST, plain JSON
-replies) on one endpoint, /mcp, and listens on 127.0.0.1: put a tunnel in front of it (start.sh uses a Cloudflare
-quick tunnel). Every request needs `Authorization: Bearer <token>`.
+Python 3.7+ and the `cryptography` package. It takes JSON-RPC over POST on one endpoint, /mcp, and listens on
+127.0.0.1: put a tunnel in front of it (start.sh uses a Cloudflare quick tunnel).
+
+Every request and reply body is sealed end to end with AES-256-GCM, under keys derived from the token, so the
+tunnel and any proxy on the way (both of which end TLS) see neither the token nor what is sent; they see only sizes
+and timing. The token itself never travels. The server takes nothing in plain text: client.py speaks this, and
+`client.py mcp` offers it to an MCP client as a local stdio server. See seal() and open_() for the format.
 
     python3 server.py --port 8765 --token-file ~/.remote-compute/token
 
@@ -13,7 +17,6 @@ Anyone holding the token has a root shell on this machine: keep it private, stop
 
 import argparse
 import base64
-import hmac
 import json
 import os
 import re
@@ -27,6 +30,15 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+try:
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.backends import default_backend
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+except ImportError:
+    sys.exit("server.py needs the cryptography package: pip install cryptography (or apt/dnf install python3-cryptography)")
+
 PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 HOME = Path(os.environ.get("REMOTE_COMPUTE_HOME", Path.home() / ".remote-compute"))
 JOBS = HOME / "jobs"
@@ -34,13 +46,16 @@ JOBS = HOME / "jobs"
 RUN_MAX_S = 90
 OUT_MAX = 64 * 1024
 READ_MAX = 8 * 1024 * 1024
-# The largest request body: a 4 MB chunk from client.py is about 5.6 MB once in base64 and JSON.
+# The largest request body: a 4 MB chunk from client.py is about 5.6 MB once in base64, JSON and sealed.
 BODY_MAX = 32 * 1024 * 1024
 JOB_ID = re.compile(r"^[0-9]{4}-[0-9]{6}-[A-Za-z0-9_-]{1,32}$")
 # Control characters in a request line would reach server.log, and a terminal, as they are.
 _CTRL = {c: "\\x%02x" % c for c in list(range(0x20)) + list(range(0x7F, 0xA0))}
 
-TOKEN = ""
+# A request is taken only within this many seconds of its timestamp, and only once.
+SKEW_S = 300
+
+KEYS = None  # (client-to-server AESGCM, server-to-client AESGCM)
 DEFAULT_CWD = str(Path.home())
 
 
@@ -307,6 +322,64 @@ TOOLS = {
 }
 
 
+# ---------- end-to-end sealing ----------
+#
+# Both ends derive two keys from the token with HKDF-SHA256, one for each direction, so a request can't be passed
+# off as a reply or the other way round. A body on the wire is
+#
+#     b"RC1" | 12-byte random nonce | AES-256-GCM ciphertext and tag
+#
+# A request's plaintext is JSON {"ts": unix time, "msg": <a JSON-RPC message or batch>}, with b"RC1 req" as
+# associated data. The server takes it only if it opens, ts is within SKEW_S of its own clock and the nonce hasn't
+# been seen: that is the authentication, and a recorded request can't be played again. A reply's plaintext is the
+# JSON-RPC reply (null for none), with b"RC1 rep" + the request's nonce as associated data, so a reply only opens
+# for the request it answers. client.py must match this.
+
+MAGIC = b"RC1"
+
+
+def derive_keys(token):
+    def key(info):
+        return AESGCM(
+            HKDF(algorithm=hashes.SHA256(), length=32, salt=b"compu-connect/e2e/v1", info=info, backend=default_backend()).derive(
+                token.encode()
+            )
+        )
+
+    return key(b"client to server"), key(b"server to client")
+
+
+def seal(aead, plaintext, aad):
+    nonce = os.urandom(12)
+    return MAGIC + nonce + aead.encrypt(nonce, plaintext, aad), nonce
+
+
+def open_(aead, body, aad_prefix, aad_suffix=b""):
+    """(plaintext, nonce); InvalidTag if it isn't sealed with this key."""
+    if len(body) < len(MAGIC) + 12 + 16 or not body.startswith(MAGIC):
+        raise InvalidTag()
+    nonce = body[len(MAGIC) : len(MAGIC) + 12]
+    return aead.decrypt(nonce, body[len(MAGIC) + 12 :], aad_prefix + aad_suffix), nonce
+
+
+_seen = {}  # request nonce -> when it was taken
+_seen_lock = threading.Lock()
+
+
+def fresh(nonce, ts):
+    """Is this request's timestamp near now, and its nonce new? Records the nonce."""
+    now = time.time()
+    if not isinstance(ts, (int, float)) or abs(now - ts) > SKEW_S:
+        return "stale request: its clock says %s, this machine's says %d (they may differ by %d s)" % (ts, now, SKEW_S)
+    with _seen_lock:
+        for n in [n for n, t in _seen.items() if now - t > 2 * SKEW_S]:
+            del _seen[n]
+        if nonce in _seen:
+            return "replayed request"
+        _seen[nonce] = now
+    return None
+
+
 # ---------- MCP over HTTP ----------
 
 
@@ -375,10 +448,6 @@ class Handler(BaseHTTPRequestHandler):
     def has_body(self):
         return bool(self.headers.get("Transfer-Encoding")) or self.headers.get("Content-Length", "0").strip() not in ("", "0")
 
-    def authorized(self):
-        got = self.headers.get("Authorization", "")
-        return hmac.compare_digest(got.encode(), ("Bearer " + TOKEN).encode())
-
     def do_GET(self):
         if self.path.rstrip("/") == "/health":
             return self.reply(200, {"ok": True}, close=self.has_body())
@@ -386,17 +455,11 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(405, {"error": "POST JSON-RPC to /mcp"}, close=self.has_body())
 
     def do_DELETE(self):
-        ok = self.authorized()
-        if not ok:
-            time.sleep(1)
-        self.reply(200 if ok else 401, {}, close=self.has_body())
+        self.reply(405, {"error": "POST sealed JSON-RPC to /mcp"}, close=self.has_body())
 
     def do_POST(self):
         if self.path.split("?")[0].rstrip("/") != "/mcp":
             return self.reply(404, {"error": "not found"}, close=True)
-        if not self.authorized():
-            time.sleep(1)
-            return self.reply(401, {"error": "bad or missing bearer token"}, close=True)
         if self.headers.get("Transfer-Encoding"):
             return self.reply(411, {"error": "send a Content-Length, not Transfer-Encoding"}, close=True)
         try:
@@ -411,14 +474,29 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
         try:
-            msg = json.loads(raw or b"null")
+            plain, nonce = open_(KEYS[0], raw, b"RC1 req")
+        except InvalidTag:
+            # Not sealed with this token: a wrong token, a plain-text (or old) client, or a forgery.
+            time.sleep(1)
+            return self.reply(401, {"error": "not sealed with this server's token; use client.py (client.py mcp for MCP)"}, close=True)
+        try:
+            req = json.loads(plain)
+            problem = fresh(nonce, req.get("ts"))
+            msg = req.get("msg")
         except Exception as e:
-            return self.reply(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(e)}})
-        if isinstance(msg, list):
-            out = [r for r in (handle(m) for m in msg) if r is not None]
-            return self.reply(200, out) if out else self.reply(202)
-        r = handle(msg) if isinstance(msg, dict) else None
-        return self.reply(200, r) if r is not None else self.reply(202)
+            problem = "bad request: %s" % e
+        if problem:
+            out = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": problem}}
+        elif isinstance(msg, list):
+            out = [r for r in (handle(m) for m in msg) if r is not None] or None
+        else:
+            out = handle(msg) if isinstance(msg, dict) else None
+        body, _ = seal(KEYS[1], json.dumps(out).encode(), b"RC1 rep" + nonce)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
 
 def reap():
@@ -429,22 +507,23 @@ def reap():
 
 
 def main():
-    global TOKEN, DEFAULT_CWD
+    global KEYS, DEFAULT_CWD
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--token-file", default=str(HOME / "token"))
     ap.add_argument("--cwd", default=DEFAULT_CWD, help="where commands run when no cwd is given")
     a = ap.parse_args()
-    TOKEN = os.environ.get("REMOTE_COMPUTE_SERVER_TOKEN") or Path(a.token_file).expanduser().read_text().strip()
-    if len(TOKEN) < 24:
+    token = os.environ.get("REMOTE_COMPUTE_SERVER_TOKEN") or Path(a.token_file).expanduser().read_text().strip()
+    if len(token) < 24:
         sys.exit("the token must be at least 24 characters")
+    KEYS = derive_keys(token)
     DEFAULT_CWD = str(Path(a.cwd).expanduser())
     JOBS.mkdir(parents=True, exist_ok=True)
     threading.Thread(target=reap, daemon=True).start()
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     srv.daemon_threads = True
-    print("remote-compute MCP on http://%s:%d/mcp" % (a.host, a.port), flush=True)
+    print("remote-compute MCP (sealed end to end) on http://%s:%d/mcp" % (a.host, a.port), flush=True)
     srv.serve_forever()
 
 
