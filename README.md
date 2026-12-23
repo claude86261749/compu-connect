@@ -53,8 +53,26 @@ TUNNEL_NAME=compu-connect TUNNEL_HOSTNAME=remote.example.com bash start.sh
 ```
 
 The script only runs the existing tunnel; it does not log in, create tunnels, or change DNS. It prints
-`REMOTE_COMPUTE_URL=https://remote.example.com/mcp`. Pass the same two variables to `start.sh status` to show
-that URL. The token and end-to-end encryption are unchanged.
+`REMOTE_COMPUTE_URL=https://remote.example.com/mcp`. Pass `TUNNEL_HOSTNAME` to `start.sh status` to show that
+URL; `stop` needs no tunnel variables. The Remote Compute token and end-to-end encryption are unchanged.
+
+### Dashboard tunnel token
+
+To avoid `cloudflared tunnel login` on this machine, create a remotely managed tunnel in the Cloudflare
+dashboard and copy its token. A Cloudflare account is still required. Configure the tunnel's public hostname to
+route to `http://127.0.0.1:8765` (or the port set by `PORT`), then provide the token without putting it in shell
+history:
+
+```sh
+read -rsp "Cloudflare tunnel token: " TUNNEL_TOKEN; echo
+export TUNNEL_TOKEN
+TUNNEL_HOSTNAME=remote.example.com bash start.sh
+unset TUNNEL_TOKEN
+```
+
+Set `TUNNEL_HOSTNAME` to that public hostname and do not set `TUNNEL_NAME` in this mode. The script passes
+`TUNNEL_TOKEN` to cloudflared through the environment, not its command line, and does not save or print it.
+Cloudflared uses the tunnel's dashboard ingress rules.
 
 ## Safety
 
@@ -72,8 +90,8 @@ that URL. The token and end-to-end encryption are unchanged.
 - **Whoever has the token has a shell as the user who ran `start.sh`**, which means root if you ran it as root.
   Keep the token private and stop the server when you're done. To rotate it, delete `~/.remote-compute/token`
   and start again.
-- A quick tunnel's URL changes every time it starts; a named tunnel keeps its configured hostname. The token
-  stays until you delete it.
+- A quick tunnel's URL changes every time it starts; a named tunnel keeps its configured hostname. The Remote
+  Compute token stays until you delete it.
 - Requests the server turns away (wrong token, wrong path, a body it won't read) close the connection, so an
   unread body can't be taken for a second request on a connection cloudflared reuses. Bodies must have a
   `Content-Length` of at most 32 MB, idle connections drop after 120 s, and control characters in request lines

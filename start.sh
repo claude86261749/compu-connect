@@ -5,12 +5,12 @@
 #     bash start.sh stop     stop both
 #     bash start.sh status   are they running, and the URL
 #
-# The default is an anonymous quick tunnel. To use a named tunnel instead, set TUNNEL_NAME to its name or UUID
-# and TUNNEL_HOSTNAME to the hostname routed to it:
+# The default is an anonymous quick tunnel. To use a named tunnel instead, set TUNNEL_HOSTNAME and either
+# TUNNEL_NAME (a name or UUID) or TUNNEL_TOKEN (a dashboard-managed tunnel token):
 #
 #     TUNNEL_NAME=compu-connect TUNNEL_HOSTNAME=remote.example.com bash start.sh
 #
-# The named tunnel and its DNS route are created separately with cloudflared; this script only runs it.
+# The named tunnel and its DNS route are created separately; this script only runs it.
 #
 # Or without a checkout:
 #
@@ -35,6 +35,7 @@ HOME_DIR="${REMOTE_COMPUTE_HOME:-$HOME/.remote-compute}"
 PORT="${PORT:-8765}"
 WORKDIR="${WORKDIR:-$HOME}"
 TUNNEL_NAME="${TUNNEL_NAME:-}"
+TUNNEL_TOKEN="${TUNNEL_TOKEN:-}"
 TUNNEL_HOSTNAME="${TUNNEL_HOSTNAME:-}"
 # Empty when the script comes in on stdin (curl | bash).
 SRC="${BASH_SOURCE[0]:-}"
@@ -65,8 +66,8 @@ stop() {
 }
 
 url() {
-  if [[ -n $TUNNEL_NAME ]]; then
-    if [[ -n $TUNNEL_HOSTNAME ]]; then printf 'https://%s' "$TUNNEL_HOSTNAME"; fi
+  if [[ -n $TUNNEL_HOSTNAME ]]; then
+    printf 'https://%s' "$TUNNEL_HOSTNAME"
   else
     grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' tunnel.log 2>/dev/null | tail -1
   fi
@@ -91,8 +92,13 @@ case "${1:-start}" in
     ;;
 esac
 
-if [[ -n $TUNNEL_NAME || -n $TUNNEL_HOSTNAME ]] && [[ -z $TUNNEL_NAME || -z $TUNNEL_HOSTNAME ]]; then
-  echo "set both TUNNEL_NAME and TUNNEL_HOSTNAME to use a named tunnel" >&2
+if [[ -n $TUNNEL_NAME && -n $TUNNEL_TOKEN ]]; then
+  echo "set either TUNNEL_NAME or TUNNEL_TOKEN, not both" >&2
+  exit 2
+fi
+if [[ -n $TUNNEL_NAME || -n $TUNNEL_TOKEN || -n $TUNNEL_HOSTNAME ]] &&
+  [[ -z $TUNNEL_HOSTNAME || ( -z $TUNNEL_NAME && -z $TUNNEL_TOKEN ) ]]; then
+  echo "set TUNNEL_HOSTNAME with either TUNNEL_NAME or TUNNEL_TOKEN" >&2
   exit 2
 fi
 
@@ -209,7 +215,9 @@ if [[ -z $up ]]; then
 fi
 
 : > tunnel.log
-if [[ -n $TUNNEL_NAME ]]; then
+if [[ -n $TUNNEL_TOKEN ]]; then
+  TUNNEL_TOKEN="$TUNNEL_TOKEN" nohup "$CF" tunnel --no-autoupdate run > tunnel.log 2>&1 < /dev/null &
+elif [[ -n $TUNNEL_NAME ]]; then
   nohup "$CF" tunnel --no-autoupdate run --url "http://127.0.0.1:$PORT" "$TUNNEL_NAME" > tunnel.log 2>&1 < /dev/null &
 else
   nohup "$CF" tunnel --no-autoupdate --url "http://127.0.0.1:$PORT" > tunnel.log 2>&1 < /dev/null &
@@ -228,6 +236,8 @@ if ! connected; then
   tail -20 tunnel.log >&2
   if [[ -n $TUNNEL_NAME ]]; then
     echo "check that the named tunnel exists, its credentials are in ~/.cloudflared, and $TUNNEL_HOSTNAME is routed to it" >&2
+  elif [[ -n $TUNNEL_TOKEN ]]; then
+    echo "check that the tunnel token is valid and $TUNNEL_HOSTNAME matches its dashboard configuration" >&2
   fi
   stop >/dev/null
   exit 1
