@@ -8,7 +8,7 @@ supply), and everything through it is encrypted end to end.
 On the machine (bare Ubuntu/Debian or Amazon Linux 2/2023 is fine):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/claude86261749/compu-connect/HEAD/start.sh | bash
+curl -fsSL https://raw.githubusercontent.com/claude86261749/compu-connect/HEAD/setup.sh | bash
 ```
 
 or, from a checkout, `bash start.sh`. It installs python3, curl, tar and python3's `cryptography` package if
