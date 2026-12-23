@@ -2,7 +2,8 @@
 
 **Remote Compute**: a small MCP server that gives a Claude Code session (one that can only reach the web over
 HTTPS) a shell on a machine you own. It can run commands, start long jobs and read their logs, and move files
-both ways. It sits behind a Cloudflare quick tunnel, and everything through it is encrypted end to end.
+both ways. It sits behind a Cloudflare tunnel (anonymous quick tunnel by default, or a named tunnel you
+supply), and everything through it is encrypted end to end.
 
 On the machine (bare Ubuntu/Debian or Amazon Linux 2/2023 is fine):
 
@@ -34,6 +35,27 @@ claude mcp add remote-compute -e REMOTE_COMPUTE_URL=… -e REMOTE_COMPUTE_TOKEN=
 `bash ~/.remote-compute/start.sh status` shows whether it's running; `… stop` stops it. If you ran it from a
 checkout, use that checkout's `start.sh` instead.
 
+## Named tunnel (stable URL)
+
+The default quick tunnel is anonymous and gets a new `trycloudflare.com` URL on every start. To use a stable
+hostname on a domain in your Cloudflare account instead, create the named tunnel and DNS route yourself once:
+
+```sh
+cloudflared tunnel login
+cloudflared tunnel create compu-connect
+cloudflared tunnel route dns compu-connect remote.example.com
+```
+
+Then pass its name (or UUID) and hostname to `start.sh`:
+
+```sh
+TUNNEL_NAME=compu-connect TUNNEL_HOSTNAME=remote.example.com bash start.sh
+```
+
+The script only runs the existing tunnel; it does not log in, create tunnels, or change DNS. It prints
+`REMOTE_COMPUTE_URL=https://remote.example.com/mcp`. Pass the same two variables to `start.sh status` to show
+that URL. The token and end-to-end encryption are unchanged.
+
 ## Safety
 
 - Nothing secret is in this repo. The token is made on the machine at first start (32 random bytes), kept in
@@ -50,7 +72,8 @@ checkout, use that checkout's `start.sh` instead.
 - **Whoever has the token has a shell as the user who ran `start.sh`**, which means root if you ran it as root.
   Keep the token private and stop the server when you're done. To rotate it, delete `~/.remote-compute/token`
   and start again.
-- The tunnel URL changes every time it starts. The token stays until you delete it.
+- A quick tunnel's URL changes every time it starts; a named tunnel keeps its configured hostname. The token
+  stays until you delete it.
 - Requests the server turns away (wrong token, wrong path, a body it won't read) close the connection, so an
   unread body can't be taken for a second request on a connection cloudflared reuses. Bodies must have a
   `Content-Length` of at most 32 MB, idle connections drop after 120 s, and control characters in request lines

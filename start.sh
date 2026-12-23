@@ -1,9 +1,16 @@
 #!/usr/bin/env bash
-# Start this machine's Remote Compute MCP server behind a Cloudflare quick tunnel; print the URL and token.
+# Start this machine's Remote Compute MCP server behind a Cloudflare tunnel; print the URL and token.
 #
 #     bash start.sh          start (or restart) both, print URL and token
 #     bash start.sh stop     stop both
 #     bash start.sh status   are they running, and the URL
+#
+# The default is an anonymous quick tunnel. To use a named tunnel instead, set TUNNEL_NAME to its name or UUID
+# and TUNNEL_HOSTNAME to the hostname routed to it:
+#
+#     TUNNEL_NAME=compu-connect TUNNEL_HOSTNAME=remote.example.com bash start.sh
+#
+# The named tunnel and its DNS route are created separately with cloudflared; this script only runs it.
 #
 # Or without a checkout:
 #
@@ -11,7 +18,7 @@
 #
 # Runs on a bare Ubuntu/Debian or Amazon Linux 2/2023: python3, curl, tar, CA certificates and python3's
 # cryptography package are installed with apt-get, dnf or yum (or pip, for cryptography) if they are missing. cloudflared is downloaded into
-# ~/.remote-compute if it isn't installed. The quick tunnel's URL changes every time it starts.
+# ~/.remote-compute if it isn't installed. A quick tunnel's URL changes every time it starts; a named tunnel's does not.
 #
 # Nothing secret is in this repo. The token is made here, on first start, and kept in ~/.remote-compute/token
 # (readable only by you); it stays until you delete that file. The server listens on 127.0.0.1 only, so the
@@ -27,6 +34,8 @@ RAW="${COMPU_CONNECT_RAW:-https://raw.githubusercontent.com/claude86261749/compu
 HOME_DIR="${REMOTE_COMPUTE_HOME:-$HOME/.remote-compute}"
 PORT="${PORT:-8765}"
 WORKDIR="${WORKDIR:-$HOME}"
+TUNNEL_NAME="${TUNNEL_NAME:-}"
+TUNNEL_HOSTNAME="${TUNNEL_HOSTNAME:-}"
 # Empty when the script comes in on stdin (curl | bash).
 SRC="${BASH_SOURCE[0]:-}"
 HERE=""
@@ -55,7 +64,13 @@ stop() {
   done
 }
 
-url() { grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' tunnel.log 2>/dev/null | tail -1; }
+url() {
+  if [[ -n $TUNNEL_NAME ]]; then
+    if [[ -n $TUNNEL_HOSTNAME ]]; then printf 'https://%s' "$TUNNEL_HOSTNAME"; fi
+  else
+    grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' tunnel.log 2>/dev/null | tail -1
+  fi
+}
 
 case "${1:-start}" in
   stop)
@@ -75,6 +90,11 @@ case "${1:-start}" in
     exit 2
     ;;
 esac
+
+if [[ -n $TUNNEL_NAME || -n $TUNNEL_HOSTNAME ]] && [[ -z $TUNNEL_NAME || -z $TUNNEL_HOSTNAME ]]; then
+  echo "set both TUNNEL_NAME and TUNNEL_HOSTNAME to use a named tunnel" >&2
+  exit 2
+fi
 
 # ---------- what a bare machine is missing ----------
 
@@ -189,10 +209,14 @@ if [[ -z $up ]]; then
 fi
 
 : > tunnel.log
-nohup "$CF" tunnel --no-autoupdate --url "http://127.0.0.1:$PORT" > tunnel.log 2>&1 < /dev/null &
+if [[ -n $TUNNEL_NAME ]]; then
+  nohup "$CF" tunnel --no-autoupdate run --url "http://127.0.0.1:$PORT" "$TUNNEL_NAME" > tunnel.log 2>&1 < /dev/null &
+else
+  nohup "$CF" tunnel --no-autoupdate --url "http://127.0.0.1:$PORT" > tunnel.log 2>&1 < /dev/null &
+fi
 echo $! > tunnel.pid
 
-# A URL is handed out before the tunnel reaches Cloudflare; it only works once a connection is registered.
+# The URL alone does not mean the tunnel reached Cloudflare; it only works once a connection is registered.
 connected() { [[ -n $(url) ]] && grep -q 'Registered tunnel connection' tunnel.log; }
 for _ in $(seq 60); do
   connected && break
@@ -202,6 +226,9 @@ done
 if ! connected; then
   echo "the tunnel did not come up; see $HOME_DIR/tunnel.log" >&2
   tail -20 tunnel.log >&2
+  if [[ -n $TUNNEL_NAME ]]; then
+    echo "check that the named tunnel exists, its credentials are in ~/.cloudflared, and $TUNNEL_HOSTNAME is routed to it" >&2
+  fi
   stop >/dev/null
   exit 1
 fi

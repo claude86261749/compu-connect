@@ -3,7 +3,7 @@
 HTTPS can work on it: run commands, start long jobs and read their logs, and move files both ways.
 
 Python 3.7+ and the `cryptography` package. It takes JSON-RPC over POST on one endpoint, /mcp, and listens on
-127.0.0.1: put a tunnel in front of it (start.sh uses a Cloudflare quick tunnel).
+127.0.0.1: put a tunnel in front of it (start.sh uses a Cloudflare quick or named tunnel).
 
 Every request and reply body is sealed end to end with AES-256-GCM, under keys derived from the token, so the
 tunnel and any proxy on the way (both of which end TLS) see neither the token nor what is sent; they see only sizes
