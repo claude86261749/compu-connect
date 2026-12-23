@@ -12,7 +12,7 @@ fi
 read -r -p "Domain (remote.example.com): " DOMAIN <&3
 read -r -s -p "Cloudflare tunnel token: " TUNNEL_TOKEN <&3
 printf '\n' >&2
-read -r -p "Set up Rust + tch with CUDA 13? [y/N] " SETUP_RUST <&3
+read -r -p "Set up Rust + tch with CUDA 13.2? [y/N] " SETUP_RUST <&3
 exec 3<&-
 
 if [[ ! $DOMAIN =~ ^[A-Za-z0-9.-]+$ || $DOMAIN == .* || $DOMAIN == *. || $DOMAIN == *..* ]]; then
